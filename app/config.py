@@ -55,6 +55,11 @@ SCHEMA: dict[str, tuple[object, str, bool]] = {
     # Scan a file as soon as Sonarr imports it (Sonarr → Connect → Webhook → /api/sonarr/webhook)
     "sonarr_import_scan": (True, "SONARR_IMPORT_SCAN", False),
     "check_imports": (True, "CHECK_IMPORTS", False),
+    # Playback checks (with Check files): what to flag. audio = no audio in your language,
+    # or another language as the default track; hevc10 / av1 = video many TVs and
+    # browsers can't play directly (the media server transcodes); interlaced; fps = an
+    # unusual frame rate.
+    "playback_flags": ("audio,hevc10,av1,interlaced,fps", "PLAYBACK_FLAGS", False),
     # Matching
     "window_seconds": (90, "WINDOW_SECONDS", False),
     "window_step_seconds": (45, "WINDOW_STEP_SECONDS", False),

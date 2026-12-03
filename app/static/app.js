@@ -126,6 +126,7 @@ async function route() {
     else if (h.startsWith("#/series/")) {
       if (h.split("/")[3] === "backup") state.tab = "options";
       if (h.split("/")[3] === "damaged") { state.tab = "plan"; state.filter = "damaged"; }
+      if (h.split("/")[3] === "playback") { state.tab = "plan"; state.filter = "playback"; }
       await renderSeries(+h.split("/")[2]);
       if (h.split("/")[3] === "backup") {
         // after the tab has laid out (its backup table loads a moment later)
@@ -196,6 +197,7 @@ async function renderHome() {
   $("#unmon-all").onclick = () => unmonitorAllDialog();
   $$(".series-card").forEach((c) => c.onclick = () => location.hash = `#/series/${c.dataset.id}`);
   $$(".bk-link").forEach((b) => b.onclick = (e) => { e.stopPropagation(); location.hash = `#/series/${b.dataset.id}/backup`; });
+  $$(".pb-link").forEach((b) => b.onclick = (e) => { e.stopPropagation(); location.hash = `#/series/${b.dataset.id}/playback`; });
   $$(".int-link").forEach((b) => b.onclick = (e) => { e.stopPropagation(); location.hash = `#/series/${b.dataset.id}/damaged`; });
 }
 
@@ -205,12 +207,15 @@ function ago(iso) {
 }
 
 // Check files: how many of the series' files don't decode cleanly.
+const PB_KIND = { audio: "audio language", hevc10: "HEVC 10-bit", av1: "AV1", interlaced: "interlaced", fps: "frame rate" };
 function integrityLine(s) {
   const i = s.integrity;
   if (!i) return "";
-  if (!i.bad && !i.warn) return i.checked_at ? `<div class="small muted">Files checked ${ago(i.checked_at)} · all decode cleanly</div>` : "";
+  const pb = i.playback ? ` <span class="badge b-info pb-link" data-id="${s.id}" style="cursor:pointer"
+    title="Files that decode fine but may not play well: ${esc(Object.entries(i.playback_kinds || {}).map(([k, n]) => `${n} ${PB_KIND[k] || k}`).join(", "))}. Click to show them in the plan">♪ ${i.playback} may not play well</span>` : "";
+  if (!i.bad && !i.warn) return i.checked_at || pb ? `<div class="small muted">${i.checked_at ? `Files checked ${ago(i.checked_at)} · all decode cleanly` : ""}${pb}</div>` : "";
   return `<div class="small"><span class="badge ${i.bad ? "b-bad" : "b-warn"} int-link" data-id="${s.id}" style="cursor:pointer"
-    title="Show these files in the plan">⚠ ${i.bad ? `${i.bad} damaged file${i.bad === 1 ? "" : "s"}` : ""}${i.bad && i.warn ? " · " : ""}${i.warn ? `${i.warn} worth a look` : ""}</span></div>`;
+    title="Show these files in the plan">⚠ ${i.bad ? `${i.bad} damaged file${i.bad === 1 ? "" : "s"}` : ""}${i.bad && i.warn ? " · " : ""}${i.warn ? `${i.warn} worth a look` : ""}</span>${pb}</div>`;
 }
 
 // Video files EpisodeID moved to the series' backup folder (duplicates, originals of
@@ -555,8 +560,12 @@ async function tabPlan(reload = true) {
   const filters = [["actions", "Changes", actionable.length], ["review", "Needs review", counts.review || 0],
     ["ok", "Correct", counts.ok || 0], ["all", "All", plan.items.length]];
   if (nDamaged) filters.push(["damaged", "⚠ Damaged", nDamaged]);
-  if (state.filter === "damaged" && !nDamaged) state.filter = "actions";
+  const hasPlayback = (it) => (it.sources || [it.source]).some((p) => integ[p] && (integ[p].playback || []).length);
+  const nPlayback = plan.items.filter(hasPlayback).length;
+  if (nPlayback) filters.push(["playback", "♪ Playback", nPlayback]);
+  if ((state.filter === "damaged" && !nDamaged) || (state.filter === "playback" && !nPlayback)) state.filter = "actions";
   const shown = plan.items.filter((it) => state.filter === "all" ? true : state.filter === "damaged" ? damaged(it) :
+    state.filter === "playback" ? hasPlayback(it) :
     state.filter === "actions" ? ACTIONABLE.includes(it.kind) : it.kind === state.filter);
   const applied = plan.status !== "draft";
   const selCount = actionable.filter((it) => it.selected).length;
@@ -692,12 +701,19 @@ function integrityOf(it) {
   return (it.sources || [it.source]).map((p) => integ[p] && { ...integ[p], rel: p }).filter((r) => r && r.status !== "ok");
 }
 
+function playbackOf(it) {
+  const integ = state.series.integrity_files || {};
+  return (it.sources || [it.source]).map((p) => integ[p] && (integ[p].playback || []).length && { rel: p, notes: integ[p].playback }).filter(Boolean);
+}
+
 function integrityBadge(it) {
   const bad = integrityOf(it);
-  if (!bad.length) return "";
+  const pb = playbackOf(it);
+  const pbBadge = pb.length ? ` <span class="badge b-info" title="${esc(pb.map((r) => `${r.rel}:\n${r.notes.map((n) => "  " + n.msg).join("\n")}`).join("\n\n"))}">♪ ${esc([...new Set(pb.flatMap((r) => r.notes.map((n) => PB_KIND[n.kind] || n.kind)))].join(" · "))}</span>` : "";
+  if (!bad.length) return pbBadge;
   const worst = bad.some((r) => r.status === "bad");
   const tip = bad.map((r) => `${r.rel}: ${r.summary}${(r.problems || []).length ? "\n" + r.problems.slice(0, 8).map((p) => `  ~${fmtTime(p.t)} ${p.msg}`).join("\n") : ""}`).join("\n\n");
-  return `<span class="badge ${worst ? "b-bad" : "b-warn"}" title="${esc(tip)}">${worst ? "⚠ damaged" : "⚠ playback issue?"}</span>`;
+  return `<span class="badge ${worst ? "b-bad" : "b-warn"}" title="${esc(tip)}">${worst ? "⚠ damaged" : "⚠ playback issue?"}</span>${pbBadge}`;
 }
 
 function integrityNote(it) {
@@ -707,7 +723,9 @@ function integrityNote(it) {
     .map((p) => `<div class="small muted">playback marked OK by you (${esc(integ[p].summary.replace(/ — e\.g\. “[^”]*”/, ""))})
       · <a href="#" class="int-accept" data-rel="${esc(p)}" data-undo="1">undo</a></div>`).join("");
   return integrityOf(it).map((r) => `<div class="small" style="color:var(--${r.status === "bad" ? "bad" : "warn"})">${esc(r.summary.replace(/ — e\.g\. “[^”]*”/, ""))}${r.status === "bad" ? " — re-download it in Sonarr" : ""}
-    <button class="btn small int-accept" data-rel="${esc(r.rel)}" style="margin-left:6px" title="You've checked it plays fine: stop flagging this file (until it's replaced)">Mark OK</button></div>`).join("") + accepted;
+    <button class="btn small int-accept" data-rel="${esc(r.rel)}" style="margin-left:6px" title="You've checked it plays fine: stop flagging this file (until it's replaced)">Mark OK</button></div>`).join("") + accepted +
+    playbackOf(it).filter((r) => !integrityOf(it).some((x) => x.rel === r.rel)).map((r) => `<div class="small" style="color:var(--info)">♪ ${esc(r.notes.map((n) => n.msg.split(" — ")[0]).join("; "))}
+    <button class="btn small int-accept" data-rel="${esc(r.rel)}" style="margin-left:6px" title="It plays fine on your devices: stop flagging this file (until it's replaced)">Mark OK</button></div>`).join("");
 }
 
 // Re-download damaged files: search Sonarr's indexers for the season, pick releases by
@@ -831,6 +849,7 @@ async function redownloadDialog(tab, cached, refresh = false) {
         <div style="flex:1;min-width:0">${kindBadge[c.kind] || ""} <span class="mono" style="word-break:break-all">${esc(c.title)}</span>
           <div class="muted">${esc([c.quality, fmtSize(c.size), c.indexer].filter(Boolean).join(" · "))}${c.extra.length ? ` · <span style="color:var(--warn)">also holds ${esc(c.extra.join(", "))}</span>` : ""}${(c.fills || []).length ? ` · <span style="color:var(--ok)">also fills ${esc(c.fills.join(", "))}</span>` : ""}${c.covers.length < f.want.length && c.kind === "title" ? ` · only ${esc(c.covers.join(", "))}` : ""}${c.kind === "title" && (c.mapped || []).length && [...c.mapped].sort().join() !== [...c.covers, ...c.extra, ...(c.fills || [])].sort().join() ? ` · numbered ${esc(c.mapped.join(", "))} in its name` : ""}</div>
           ${c.hard_rejections.length ? `<div style="color:var(--bad)">Sonarr: ${esc(c.hard_rejections.join("; "))}</div>` : ""}
+          ${(c.playback || []).length ? `<div style="color:var(--warn)">♪ ${esc(c.playback.join(" · "))}</div>` : ""}
           ${c.imported_before ? `<div style="color:var(--warn)">imported before for ${esc([...c.covers, ...(c.fills || [])].join(", "))}${/^\d{4}-/.test(c.imported_before) ? ` (${esc(new Date(c.imported_before).toLocaleDateString())})` : ""} — and needed re-downloading again, so not ticked</div>` : ""}
         </div></label>`).join("") : `<div class="small muted" style="margin-top:6px">No releases found.</div>`}
     </details>`).join("")}</div>
@@ -1752,6 +1771,15 @@ async function renderSettings() {
     ${cb("allow_splits", "Allow splitting multi-episode files", "Lossless cuts at the black gap between episodes.")}</fieldset>
   <fieldset><legend>File check</legend>
     ${f("auto_check_hours", "Check for new files every (hours)", "Looks for added, replaced or removed video files in every scanned series (names, sizes and dates only — no video is read). A series with changes is flagged on its card and gets references fetched for new episodes; scanning is left to you. 0 turns it off.", "number")}
+    <div class="field"><label>Playback checks (with Check files)${L("playback_flags") ? ' <span class="locked">(set by env)</span>' : ""}</label>
+      <input type="hidden" name="playback_flags" id="pb-flags" value="${esc(s.playback_flags || "")}" ${L("playback_flags") ? "disabled" : ""}>
+      <div>${[["audio", "Audio: no track in your language (Subtitle language), or another language as the default track"],
+         ["hevc10", "HEVC 10-bit video (many TVs, browsers and older devices make the media server transcode it)"],
+         ["av1", "AV1 video (older devices can't play it directly)"], ["interlaced", "Interlaced video"],
+         ["fps", "Unusual frame rate"]].map(([k, l]) => `<label class="small" style="display:flex;gap:8px;align-items:center;font-weight:normal;margin:3px 0">
+         <input type="checkbox" class="pb-flag" style="width:16px;height:16px;flex:none" data-k="${k}" ${(s.playback_flags || "").split(",").includes(k) ? "checked" : ""} ${L("playback_flags") ? "disabled" : ""}> ${esc(l)}</label>`).join("")}</div>
+      <div class="hint">Files that decode fine but may not play well are marked ♪ in the plan and on the series card, and
+        Re-download prefers releases without these. Read from each file's streams — no extra decoding.</div></div>
     <div class="row" style="justify-content:flex-end"><span class="small muted" id="fc-out"></span>
       <button class="btn small" type="button" id="fc-now">Check now</button></div></fieldset>
   <fieldset><legend>Security</legend>
@@ -1787,6 +1815,9 @@ async function renderSettings() {
     });
     return out;
   };
+  $$(".pb-flag", form).forEach((c) => c.onchange = () => {
+    $("#pb-flags").value = $$(".pb-flag", form).filter((x) => x.checked).map((x) => x.dataset.k).join(",");
+  });
   form.onsubmit = async (e) => {
     e.preventDefault();
     try { await api("/api/settings", { method: "PUT", body: collect() }); toast("Settings saved"); refreshChips(); }

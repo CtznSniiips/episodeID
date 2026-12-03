@@ -84,6 +84,33 @@ def _quality_of(rel: str) -> str | None:
     return m.group(1).lower() if m else None
 
 
+_HEVC = re.compile(r"(?i)(?<![a-z0-9])(x\.?265|h\.?265|hevc)(?![a-z0-9])")
+_TENBIT = re.compile(r"(?i)(?<![a-z0-9])(10[ .-]?bit|hi10p?|main10)(?![a-z0-9])")
+_AV1 = re.compile(r"(?i)(?<![a-z0-9])av1(?![a-z0-9])")
+
+
+def release_playback_notes(r: dict) -> list[str]:
+    """Playback concerns a release's name and Sonarr's languages show before it's
+    downloaded, by the same Settings flags as Check files."""
+    from .config import get_settings
+    from .integrity import _LANGS
+    s = get_settings()
+    on = {x.strip() for x in (s.get("playback_flags") or "").split(",") if x.strip()}
+    want = (s.get("subtitle_language") or "en").lower()[:2]
+    wname = _LANGS.get(want, (want.upper(),))[-1]
+    title = r.get("title") or ""
+    out = []
+    langs = [(x.get("name") or "") for x in r.get("languages") or [] if isinstance(x, dict)]
+    known = [x for x in langs if x and x.lower() not in ("unknown", "original", "any")]
+    if "audio" in on and known and not any(x.lower() == wname.lower() for x in known):
+        out.append(f"not {wname} ({', '.join(known)})")
+    if "hevc10" in on and _HEVC.search(title) and _TENBIT.search(title):
+        out.append("HEVC 10-bit")
+    if "av1" in on and _AV1.search(title):
+        out.append("AV1")
+    return out
+
+
 def candidates(want: list[str], releases: list[dict], episodes: list[dict], series_name: str,
                current_quality: str | None, fill: set | None = None) -> list[dict]:
     """Releases that could replace a file holding the episodes `want` (or fetch missing
@@ -112,6 +139,7 @@ def candidates(want: list[str], releases: list[dict], episodes: list[dict], seri
         rej = _rejections(r)
         hard = [x for x in rej if not SOFT_REJECTIONS.search(x)]
         q = ((r.get("quality") or {}).get("quality") or {}).get("name") or ""
+        notes = release_playback_notes(r)
         out.append({
             "guid": r.get("guid"), "indexerId": r.get("indexerId"), "indexer": r.get("indexer"),
             "title": title, "size": r.get("size") or 0, "quality": q, "protocol": r.get("protocol"),
@@ -119,7 +147,10 @@ def candidates(want: list[str], releases: list[dict], episodes: list[dict], seri
             "mapped": mapped,  # the episodes Sonarr would take it for, going by its numbers
             "hard_rejections": hard,
             "release": {k: r.get(k) for k in ("guid", "indexerId", "quality", "languages")},
-            "rank": ({"title": 2, "numbers": 1, "pack": 0}[kind], len(covers), -len(extra), not hard, q.lower() == (current_quality or ""),
+            "playback": notes,
+            # after title and episodes: no playback concerns (your language, video your devices play directly)
+            "rank": ({"title": 2, "numbers": 1, "pack": 0}[kind], len(covers), -len(extra), not hard, -len(notes),
+                     q.lower() == (current_quality or ""),
                      r.get("protocol") == "usenet", -(r.get("age") or 0)),
         })
     out.sort(key=lambda c: c["rank"], reverse=True)

@@ -78,9 +78,107 @@ def probe(video: Path) -> dict:
                 m = re.match(r"(\d+):(\d+):([\d.]+)", tag)
                 if m:
                     dur = int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3])
+            tags = s.get("tags") or {}
             streams.append({"type": s["codec_type"], "codec": s.get("codec_name"),
-                            "start": f(s.get("start_time")), "duration": dur})
+                            "start": f(s.get("start_time")), "duration": dur,
+                            "lang": (tags.get("language") or "").lower() or None, "title": tags.get("title"),
+                            "default": bool((s.get("disposition") or {}).get("default")),
+                            "pix_fmt": s.get("pix_fmt"), "bits": s.get("bits_per_raw_sample"),
+                            "profile": s.get("profile"), "field_order": s.get("field_order"),
+                            "fps": _rate(s.get("avg_frame_rate")) or _rate(s.get("r_frame_rate")),
+                            "width": s.get("width"), "height": s.get("height"), "channels": s.get("channels")})
     return {"duration": f((data.get("format") or {}).get("duration")), "streams": streams}
+
+
+def _rate(r: str | None) -> float | None:
+    try:
+        n, d = (r or "").split("/")
+        return round(float(n) / float(d), 3) if float(d) else None
+    except ValueError:
+        return None
+
+
+# ----------------------------------------------------------- playback checks
+# Not damage — files that decode fine but may not play well: no audio in your language
+# (or another language as the default track), or video many TVs and browsers can't play
+# directly so the media server has to transcode it.
+
+_LANGS = {"en": ("eng", "en", "english", "English"), "de": ("ger", "deu", "de", "german", "German"),
+          "fr": ("fre", "fra", "fr", "french", "French"), "es": ("spa", "es", "spanish", "Spanish"),
+          "it": ("ita", "it", "italian", "Italian"), "nl": ("dut", "nld", "nl", "dutch", "Dutch"),
+          "pt": ("por", "pt", "portuguese", "Portuguese"), "sv": ("swe", "sv", "swedish", "Swedish"),
+          "da": ("dan", "da", "danish", "Danish"), "no": ("nor", "nob", "no", "norwegian", "Norwegian"),
+          "fi": ("fin", "fi", "finnish", "Finnish"), "pl": ("pol", "pl", "polish", "Polish"),
+          "ja": ("jpn", "ja", "japanese", "Japanese"), "ko": ("kor", "ko", "korean", "Korean"),
+          "zh": ("chi", "zho", "zh", "chinese", "Chinese"), "ru": ("rus", "ru", "russian", "Russian"),
+          "hu": ("hun", "hu", "hungarian", "Hungarian"), "cs": ("cze", "ces", "cs", "czech", "Czech"),
+          "tr": ("tur", "tr", "turkish", "Turkish"), "ar": ("ara", "ar", "arabic", "Arabic"),
+          "hi": ("hin", "hi", "hindi", "Hindi"), "he": ("heb", "he", "hebrew", "Hebrew")}
+_UNKNOWN = {None, "", "und", "unk", "mis", "mul", "zxx", "qaa"}
+_STD_FPS = (23.976, 24.0, 25.0, 29.97, 30.0, 47.952, 48.0, 50.0, 59.94, 60.0)
+
+
+def lang_name(code: str | None) -> str:
+    c = (code or "").lower()
+    for names in _LANGS.values():
+        if c in names[:-1]:
+            return names[-1]
+    return code or "unknown"
+
+
+def _is_lang(code: str | None, want: str) -> bool:
+    names = _LANGS.get(want, (want,))
+    return (code or "").lower() in names[:-1] if len(names) > 1 else (code or "").lower().startswith(want)
+
+
+def av_facts(info: dict) -> dict:
+    """The few stream facts the playback checks use (kept with the file's result)."""
+    v = next((s for s in info["streams"] if s["type"] == "video"), None)
+    keep = ("codec", "pix_fmt", "bits", "profile", "field_order", "fps", "width", "height")
+    return {"video": {k: v.get(k) for k in keep} if v else None,
+            "audio": [{k: a.get(k) for k in ("codec", "lang", "default", "title", "channels")}
+                      for a in info["streams"] if a["type"] == "audio"]}
+
+
+def playback_notes(av: dict | None, flags: str | None = None, lang: str | None = None) -> list[dict]:
+    """What may not play well, by the flags in Settings (PLAYBACK_FLAGS)."""
+    if not av:
+        return []
+    s = get_settings()
+    on = {x.strip() for x in (flags if flags is not None else s.get("playback_flags") or "").split(",") if x.strip()}
+    want = (lang or s.get("subtitle_language") or "en").lower()[:2]
+    wname = lang_name(want) if want not in _LANGS else _LANGS[want][-1]
+    out = []
+    auds = av.get("audio") or []
+    if "audio" in on:
+        if not auds:
+            out.append({"kind": "audio", "msg": "no audio track"})
+        else:
+            known = [a for a in auds if (a.get("lang") or "").lower() not in _UNKNOWN]
+            mine = [a for a in auds if _is_lang(a.get("lang"), want)]
+            if known and not mine and len(known) == len(auds):
+                langs = ", ".join(dict.fromkeys(lang_name(a["lang"]) for a in known))
+                out.append({"kind": "audio", "msg": f"no {wname} audio (only {langs})"})
+            elif mine:
+                default = next((a for a in auds if a.get("default")), auds[0])
+                if not _is_lang(default.get("lang"), want) and (default.get("lang") or "").lower() not in _UNKNOWN:
+                    n = auds.index(mine[0]) + 1
+                    out.append({"kind": "audio", "msg": f"default audio is {lang_name(default['lang'])} — "
+                                                        f"{wname} is audio track {n}"})
+    v = av.get("video") or {}
+    codec = (v.get("codec") or "").lower()
+    ten = "10" in (v.get("pix_fmt") or "") or str(v.get("bits") or "") in ("10", "12") or "main 10" in (v.get("profile") or "").lower()
+    if "hevc10" in on and codec in ("hevc", "h265") and ten:
+        out.append({"kind": "hevc10", "msg": "HEVC 10-bit video — many TVs, browsers and older devices can't play it "
+                                             "directly, so the media server transcodes it"})
+    if "av1" in on and codec == "av1":
+        out.append({"kind": "av1", "msg": "AV1 video — older devices can't play it directly"})
+    if "interlaced" in on and (v.get("field_order") or "") in ("tt", "bb", "tb", "bt"):
+        out.append({"kind": "interlaced", "msg": "interlaced video — may show combing, or be transcoded"})
+    fps = v.get("fps")
+    if "fps" in on and fps and not any(abs(fps - x) < 0.02 for x in _STD_FPS):
+        out.append({"kind": "fps", "msg": f"unusual frame rate ({fps:g} fps) — may stutter or be transcoded"})
+    return out
 
 
 def _decode(video: Path, method: str, duration: float | None, ctx=None) -> dict:
@@ -150,6 +248,12 @@ def check_file(video: Path, ctx=None, force: bool = False) -> dict:
     if not force:
         c = cached(video)
         if c:
+            if "av" not in c:  # checked before playback checks existed: just read the streams (quick)
+                try:
+                    c["av"] = av_facts(probe(video))
+                    _save(_key(video), c)
+                except Exception:  # noqa: BLE001
+                    c["av"] = None
             return c
     from .titlecard import decode_method
     key = _key(video)
@@ -164,6 +268,7 @@ def check_file(video: Path, ctx=None, force: bool = False) -> dict:
         return res
     dur = info["duration"]
     res["duration"] = dur
+    res["av"] = av_facts(info)
     method = decode_method()
     d = _decode(video, method, dur, ctx)
     if method != "cpu" and d["rc"] != 0 and d["decoded_to"] < 1 and \
@@ -259,7 +364,10 @@ def current(series: dict) -> dict:
     acc = load_state(series["id"]).get("accepted") or {}
     for rel, v in out.items():
         if v.get("key") in acc and v.get("status") != "ok":
-            out[rel] = {**v, "was": v["status"], "status": "ok", "accepted": acc[v["key"]].get("at")}
+            v = out[rel] = {**v, "was": v["status"], "status": "ok", "accepted": acc[v["key"]].get("at")}
+        # playback notes are worked out now, so changing what's flagged in Settings applies at once;
+        # a file you marked as fine (it plays well for you) has none
+        out[rel] = {**v, "playback": [] if v.get("key") in acc else playback_notes(v.get("av"))}
     return out
 
 
@@ -296,13 +404,18 @@ def card_summary(series: dict) -> dict | None:
     st = load_state(series["id"])
     if not st.get("files"):
         return None
-    bad = warn = 0
+    bad = warn = playback = 0
+    kinds: dict[str, int] = {}
     for v in current(series).values():  # files as they are now (renamed ones follow; replaced drop out)
         bad += v.get("status") == "bad"
         warn += v.get("status") == "warn"
-    if not st.get("checked_at") and not (bad or warn):
+        playback += bool(v.get("playback"))
+        for n in v.get("playback") or []:
+            kinds[n["kind"]] = kinds.get(n["kind"], 0) + 1
+    if not st.get("checked_at") and not (bad or warn or playback):
         return None  # only new downloads checked so far, all fine: nothing to say yet
-    return {"checked_at": st.get("checked_at"), "checked": len(st.get("files") or {}), "bad": bad, "warn": warn}
+    return {"checked_at": st.get("checked_at"), "checked": len(st.get("files") or {}), "bad": bad, "warn": warn,
+            "playback": playback, "playback_kinds": kinds}
 
 
 @handler("check_files")
@@ -354,11 +467,15 @@ def run_check(series: dict, videos: list[Path], ctx, force: bool = False, keep_o
         counts[r["status"]] += 1
         files[rel] = {"key": _key(v), "status": r["status"], "summary": summary_line(r),
                       "issues": r.get("issues") or [], "errors": r.get("errors", 0),
-                      "problems": (r.get("problems") or [])[:12], "checked_at": r.get("checked_at")}
+                      "problems": (r.get("problems") or [])[:12], "checked_at": r.get("checked_at"),
+                      "av": r.get("av")}
         if r["status"] != "ok":
             ctx.log(f"  {'⚠' if r['status'] == 'bad' else '?'} {rel}: {summary_line(r)}")
         elif quiet_start:
             ctx.log(f"  ✓ {rel}: decodes cleanly")
+        notes = playback_notes(r.get("av"))
+        if notes:
+            ctx.log(f"  ♪ {rel}: " + "; ".join(n["msg"].split(" — ")[0] for n in notes))
         # save as we go: a cancelled or interrupted check keeps what it found
         # checked_at is when the whole series was last checked (new downloads alone don't count)
         _save_state(series["id"], {"checked_at": st.get("checked_at") if quiet_start else db.now(),
